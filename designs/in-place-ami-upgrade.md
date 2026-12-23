@@ -2,7 +2,7 @@
 
 Let drift resolve an AMI change on an existing EC2 instance by replacing its root volume, instead of terminating and replacing the node.
 
-This is the AWS provider half of [In-Place Drift Remediation](https://github.com/kubernetes-sigs/karpenter/pull/3460), which replaces `IsDrifted` with the provider-agnostic `GetDriftStatus` (`NoOp | Replace | Reboot`) and reuses the reboot lifecycle.
+This is the AWS provider half of [In-Place Drift Remediation](https://github.com/kubernetes-sigs/karpenter/pull/3460), which replaces `IsDrifted` with the provider-agnostic `GetDriftStatus` (`NoOp | ReplaceNode | RebootNode`) and reuses the reboot lifecycle.
 This document covers the EC2NodeClass opt-in and everything EC2-specific.
 
 ## Motivation
@@ -38,10 +38,9 @@ spec:
 
 - `ReplaceNode`: today's behavior.
 - `ReplaceRootVolume`: prefer an in-place root volume replacement for AMI drift. Falls back to replacing the instance whenever a safety check fails or the swap fails.
-  Takes effect only with the `ReplaceRootVolume` AWS feature gate enabled (alpha, disabled by default).
-  With the gate disabled, the provider ignores `amiDriftAction` and AMI drift replaces instances.
-  Core Karpenter gets a `RebootForDrift` package variable (default `false`) that a provider sets at startup, here from the `ReplaceRootVolume` gate.
-  It is not a user-facing gate, and while it is `false` core never acts on the `Reboot` action for drift.
+  Takes effect only with the `ReplaceRootVolume` AWS feature gate and the core `InPlaceDrift` feature gate enabled (both alpha, disabled by default).
+  With either gate disabled, the provider ignores `amiDriftAction`, makes no root volume task calls, and AMI drift replaces instances.
+  While `InPlaceDrift` is disabled, core never acts on the `RebootNode` action for drift.
 
 Each entry in `status.amis` reports whether that AMI can be swapped in place:
 
@@ -61,20 +60,20 @@ status:
       requirements: [...]
       inPlaceUpgrade:
         supported: false
-        reason: Unauthorized
-        message: "Controller isn't authorized to call ec2:CreateReplaceRootVolumeTask: ..."
+        reason: Unknown
+        message: checking the root snapshot's permissions failed
 ```
 
 An EC2NodeClass can resolve several AMIs (per architecture or variant), and each can pass or fail on its own, so the result lives on the AMI entry rather than in one EC2NodeClass condition.
-A result is unknown (no `supported` value) while a check can't complete.
+While a check can't complete, the result is `supported: false` with reason `Unknown` and a `message` naming the check, and after 15 minutes `ChecksIncomplete`.
 The sub-reconciler keeps in memory when each AMI's result became unknown, so the status carries no timestamp.
-After a controller restart the 15 minute bound starts again.
+After a controller restart the 15 minute bound starts again, unless the AMI already reports `ChecksIncomplete`.
 
 An AMI cannot be swapped in place, and `reason` names the check, when:
 
 - `ProductCodes`: the AMI carries Marketplace product codes. EC2 requires the new AMI to have the same product code and billing information as the instance, so Karpenter only swaps AMIs without product codes. Karpenter reads this from the image's `ProductCodes` in `DescribeImages`.
 - `SnapshotNotReadable`: the node's account cannot create a volume from the AMI's root snapshot (`createVolumePermission`), which is common when AMIs are published from a central account. Karpenter reads this from `DescribeSnapshots` with a `snapshot-id` filter, which leaves out snapshots the account can't see. Passing `SnapshotIds` instead fails the whole call with `InvalidSnapshot.NotFound` when any one of them isn't shared, and `RestorableByUserIds=self` leaves out public snapshots.
-- `Unauthorized`: the controller isn't authorized to make a call a swap to this AMI needs, and `message` names the call (see [Authorization Check](#authorization-check)).
+- `Unknown` and `ChecksIncomplete`: a check couldn't complete, as described above.
 
 Node-level checks run per NodeClaim and are not reported in `status.amis`, because they compare the AMI with the running instance. They cover every deterministic EC2 [requirement](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/replace-root.html), so a swap EC2 would reject never drains the node.
 The AMI family and variant must be unchanged, which also keeps the architecture and virtualization type EC2 requires, and the instance must be running and not bare metal.
@@ -82,9 +81,9 @@ The Kubernetes minor version is not checked: Karpenter can't always know an AMI'
 The user docs tell operators that an AMI update to another Kubernetes minor version is also swapped in place, so they should test that upgrade on non-production nodes first, or set `amiDriftAction: ReplaceNode` for it.
 The node is also not swapped, and the event names the check, when:
 
-- `EnaSupport`: the instance has ENA enabled and the AMI does not support it.
-- `SriovNetSupport`: the instance has sriov-net enabled and the AMI does not support it.
-- `TpmSupport`: the instance has NitroTPM enabled and the AMI does not.
+- `ENA`: the instance has ENA enabled and the AMI does not support it.
+- `SriovNet`: the instance has sriov-net enabled and the AMI does not support it.
+- `InstanceNitroTPM`: the instance has NitroTPM enabled and the AMI does not.
 - `BootMode`: the AMI's boot mode is `uefi` or `legacy-bios` and differs from the instance's `currentInstanceBootMode`.
 
 These fields come from the `DescribeInstances` and `DescribeImages` responses Karpenter already fetches, so the checks add no API calls.
@@ -97,30 +96,30 @@ Bottlerocket is the main case: its AMI defines a root volume and a data volume, 
 ### How It Works
 
 A swap runs in three phases: decide, swap, confirm.
-This section uses "the `Reboot` action" for what `GetDriftStatus` returns and "`CloudProvider.Reboot`" for the method core calls after the drain.
+This section uses "the `RebootNode` action" for what `GetDriftStatus` returns and "`CloudProvider.Reboot`" for the method core calls after the drain.
 
 1. **Decide.** `GetDriftStatus` returns `NoOp` when nothing drifted.
-   It returns the `Reboot` action only when all of these hold, and `Replace` otherwise:
-   - The `ReplaceRootVolume` feature gate is enabled, `amiDriftAction` is `ReplaceRootVolume` and `AMIDrift` is the only drift reason.
-   - The target AMI passes the AMI-level gates, including the [authorization check](#authorization-check), in its `status.amis[].inPlaceUpgrade` entry.
+   It returns the `RebootNode` action only when all of these hold, and `ReplaceNode` otherwise:
+   - The `ReplaceRootVolume` and `InPlaceDrift` feature gates are enabled, `amiDriftAction` is `ReplaceRootVolume` and `AMIDrift` is the only drift reason.
+   - The target AMI passes the AMI-level gates in its `status.amis[].inPlaceUpgrade` entry, and the [authorization check](#authorization-check) has not failed.
      The target is the AMI the NodeClaim would launch with now.
    - The node passes the node-level checks listed under Proposed Spec, against the target AMI and the running instance.
 
    Every failed gate emits an event naming it.
 2. **Swap.** Core commits the reboot with `DisruptionReason=Drifted`, drains the node, and calls `CloudProvider.Reboot`.
    With that reason, `CloudProvider.Reboot` runs the step 1 decision again, since the drain can end long after it.
-   If the answer is now `Replace`, it returns `NodeRebootFailedError`, so core fails the reboot right away and deletes the NodeClaim, and the provisioner replaces the drained node.
+   If the answer is now `ReplaceNode`, it returns `NodeRebootFailedError`, so core fails the reboot right away and deletes the NodeClaim, and the provisioner replaces the drained node.
    If the decision can't run, for example when an API call fails, it returns an error and core retries until the reboot's issuance timeout.
    Otherwise it starts a root volume replacement task for the target AMI instead of calling `RebootInstances`.
-   If the instance already has an unfinished task, it joins that task instead of creating another.
-   If the node already runs the target AMI, it does a plain reboot.
+   If the instance already has this operation's task, it joins that task instead of creating another.
+   If the node is no longer drifted, it returns `NodeRebootFailedError` with `NoLongerDrifted`.
    If EC2 rejects the task, it also returns `NodeRebootFailedError`.
    Any other reboot stays `RebootInstances`.
 3. **Confirm.** On every drift pass, `GetDriftStatus` reads the instance's latest root volume replacement task before the gates:
-   - `pending` or `in-progress`: core's `DriftOperationInProgressError`, so the NodeClaim stays `Drifted` and core commits no disruption for it until the task ends.
-     The task can still be running after core's reboot succeeds, and a `Reboot` answer then would commit a second reboot with a new `operationID`.
+   - `pending` or `in-progress`: core's `DriftOperationInProgressError`, so the NodeClaim stays `Drifted` and core commits no disruption for it until the task ends or 2 hours after the reboot ended.
+     The task can still be running after core's reboot succeeds, and a `RebootNode` answer then would commit a second reboot with a new `operationID`.
    - `succeeded` on the target AMI: `NoOp`, even before `status.imageID` is updated.
-   - `failed` or `failed-detached`: `Replace`, and core replaces the node through its normal drift path.
+   - `failed`, `failing-detached` or `failed-detached`: `ReplaceNode`, and core replaces the node through its normal drift path.
    - `succeeded` on an older AMI, or no task: the gates in step 1 decide.
 4. **Keep `status.imageID` current.** Core does not read the AMI back after the reboot.
    A controller watches NodeClaims that have a `Rebooting` condition.
@@ -132,30 +131,28 @@ Implementation details are in the [appendix](#appendix-implementation-details).
 #### Authorization Check
 
 A missing permission would otherwise make every task lookup or swap fail, so AMI drift would be silently blocked: the node is never marked `Drifted`, never rebooted and never replaced.
-When the `ReplaceRootVolume` feature gate is enabled and `amiDriftAction` is `ReplaceRootVolume`, a new EC2NodeClass sub-reconciler, next to the [existing ones](https://github.com/aws/karpenter-provider-aws/blob/0851e84c1e9987d9d2ad6836a45ea382452dc9e8/pkg/controllers/nodeclass/controller.go#L109-L116), dry runs the calls a swap makes for each resolved AMI:
+When both feature gates are enabled and `amiDriftAction` is `ReplaceRootVolume`, a new EC2NodeClass sub-reconciler, next to the [existing ones](https://github.com/aws/karpenter-provider-aws/blob/0851e84c1e9987d9d2ad6836a45ea382452dc9e8/pkg/controllers/nodeclass/controller.go#L109-L116), checks the calls a swap makes:
 
-- `CreateReplaceRootVolumeTask` with `DryRun=true`, the task tags and the AMI, against a running instance of a NodeClaim on the EC2NodeClass.
-  The instance is needed because the IAM statement is scoped by the instance's tags, and each AMI is checked because operators can narrow the image statement, for example with `ec2:Owner`.
-- `DescribeReplaceRootVolumeTasks` with `DryRun=true`.
-  `DescribeSnapshots` runs for real, because it is also the snapshot gate, and a denied call counts the same way.
+- `CreateReplaceRootVolumeTask` is not dry run, because that needs a running instance of the EC2NodeClass.
+  A denied create or tag on create fails the reboot after the drain, naming the call, and the drained node is replaced.
+- `DescribeReplaceRootVolumeTasks` with `DryRun=true` sets the EC2NodeClass `InPlaceUpgradeAuthorized` condition.
+  `DescribeSnapshots` runs for real, because it is also the snapshot gate, and while it is denied the AMIs report `Unknown`.
 
-A denied call sets the AMI's `inPlaceUpgrade` to `supported: false` with reason `Unauthorized` and a message naming the call.
-When the task is denied with tags but allowed without them, the message names the missing tag-on-create permission.
-AMI drift to that AMI then returns `Replace` and emits an event naming the reason, so it falls back to replacing the instance instead of stalling.
-While a dry run can't complete, for example when it is throttled or keeps returning a server error, the AMI's result is unknown.
-`GetDriftStatus` returns an error and retries while the result has been unknown for less than 15 minutes (tracked in memory), then returns `Replace` and emits an event, so a check that never completes delays a rollout by at most 15 minutes instead of stalling it.
-With no running instance there is nothing to swap, so the AMI-level results stand until one runs.
+A denied dry run sets the condition to `False` with a reason and message naming the call, and only `False` stops swaps.
+AMI drift then returns `ReplaceNode` and emits an event naming the reason, so it falls back to replacing the instance instead of stalling.
+While an AMI check can't complete, for example when it is throttled or keeps returning a server error, the AMI's result is unknown.
+`GetDriftStatus` returns an error and retries while the result has been unknown for less than 15 minutes (tracked in memory), then returns `ReplaceNode` and emits an event, so a check that never completes delays a rollout by at most 15 minutes instead of stalling it.
 
-The check only writes `status.amis`, never an EC2NodeClass condition, so it never blocks validation or launches and only decides between in-place and replace.
-Dry run results are cached per AMI, like the validation controller's dry runs.
-`--disable-dry-run` skips the dry runs, and the AMI-level gates still run.
+The condition is not part of `Ready`, so the check never blocks validation or launches and only decides between in-place and replace.
+The dry run result is cached for 30 minutes and shared by every EC2NodeClass.
+`--disable-dry-run` skips the dry run, leaving the condition `Unknown`, and the AMI-level gates still run.
 
 ### IAM
 
 The controller policy gains one write action, its tag-on-create permission and two reads.
 The write is scoped like `RebootInstances` in `AllowScopedDeletion`: the instance must carry the cluster and NodePool tags.
 The task is tagged on create, so it is scoped by request tags like the resources in `AllowScopedEC2InstanceActionsWithTags`, and tagging it needs `ec2:CreateTags` with `ec2:CreateAction=CreateReplaceRootVolumeTask`, like `AllowScopedResourceCreationTagging`.
-`TagSpecifications` only tags the task, so the new root volume's statement has no tag condition.
+`TagSpecifications` also tags the new root volume, so the tagging statement covers `volume/*` too; the new root volume's statement has no tag condition.
 The image statement allows any AMI, matching `RunInstances` in `AllowScopedEC2InstanceAccessActions`; operators can narrow it with `ec2:Owner`.
 
 ```json
@@ -200,7 +197,10 @@ The image statement allows any AMI, matching `RunInstances` in `AllowScopedEC2In
 {
   "Sid": "AllowScopedReplaceRootVolumeTaskTagging",
   "Effect": "Allow",
-  "Resource": "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:replace-root-volume-task/*",
+  "Resource": [
+    "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:replace-root-volume-task/*",
+    "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:volume/*"
+  ],
   "Action": "ec2:CreateTags",
   "Condition": {
     "StringEquals": {
@@ -217,7 +217,7 @@ The image statement allows any AMI, matching `RunInstances` in `AllowScopedEC2In
 
 `ec2:DescribeReplaceRootVolumeTasks` (confirming the swap) and `ec2:DescribeSnapshots` (the snapshot gate) join `AllowRegionalReadActions`.
 The [authorization check](#authorization-check) dry runs need no extra permissions: a dry run is authorized like the real call.
-Whether `DeleteReplacedRootVolume=true` also needs `ec2:DeleteVolume` is not verified yet.
+`DeleteReplacedRootVolume=true` needs no `ec2:DeleteVolume`.
 Encrypted root volumes need the KMS permissions EC2 requires to detach them.
 
 ### Interaction with Existing Features
@@ -243,11 +243,11 @@ Encrypted root volumes need the KMS permissions EC2 requires to detach them.
 
 ### Observability
 
-- `status.amis[].inPlaceUpgrade` for AMI-level eligibility, with the failed gate as `reason`, and for missing swap permissions, `Unauthorized` with the denied call in `message`.
-  An unknown result has no `supported` value, and the 15 minute fallback emits an event.
+- `status.amis[].inPlaceUpgrade` for AMI-level eligibility, with the failed gate as `reason`, and the `InPlaceUpgradeAuthorized` condition for the describe permission.
+  A check that can't complete reports `Unknown`, then `ChecksIncomplete`, and the 15 minute fallback emits an event.
 - A NodeClaim event when AMI-only drift on a `ReplaceRootVolume` EC2NodeClass falls back to replacing the instance, naming the gate that failed (for example `SnapshotNotReadable`).
-- A counter of root volume replacement tasks by outcome (`succeeded`, `failed`, `failed-detached`), so operators can alert on failed swaps.
-- User docs tell operators to check for leaked root volumes after failed swaps, which the task counter's `failed` outcome signals.
+- `karpenter_cloudprovider_root_volume_replacement_tasks_total` counts root volume replacement tasks by outcome (`succeeded`, `failed`, `failed_detached`), so operators can alert on failed swaps.
+- User docs tell operators to check for leaked root volumes after failed swaps, which the task counter's `failed_detached` outcome signals.
   The `kubernetes.io/cluster/<cluster>` and `karpenter.sh/nodepool` tags Karpenter puts on the volumes it launches are not enough to find them, because users can keep volumes on purpose with [`deleteOnTermination: false`](https://karpenter.sh/docs/concepts/nodeclasses/#specblockdevicemappings).
   The docs scope the check to `available` volumes with those tags from EC2NodeClasses whose root volume mapping does not set `deleteOnTermination: false`; such a volume outlived its instance and can be deleted once its data is no longer needed.
 - Swap duration comes from core's existing reboot histograms, `karpenter_nodes_reboot_duration_seconds` and `karpenter_nodes_reboot_recovery_duration_seconds` ([metrics.go](https://github.com/kubernetes-sigs/karpenter/blob/dbc3490/pkg/controllers/nodeclaim/reboot/metrics.go#L64-L89)), which cover every reboot. [In-Place Drift Remediation](https://github.com/kubernetes-sigs/karpenter/pull/3460) adds a disruption reason label so drift swaps can be told apart from repair reboots, which gives Beta the duration data it needs.
@@ -258,11 +258,11 @@ Encrypted root volumes need the KMS permissions EC2 requires to detach them.
 - **Snapshot not shared to the node's account.** The gate fails and the node is replaced. Operators fix sharing and later rollouts go in place.
 - **Controller restart mid-swap.** The NodeClaim still has its `Rebooting` condition, so the first batched lookup finds the `pending` or `in-progress` task, and `CloudProvider.Reboot` joins it instead of creating a second one.
 - **AMI drifts again during a swap.** The running task finishes on the older AMI and `status.imageID` is updated to it. The next drift pass sees drift to the newer AMI and starts a new reboot with a new `operationID`.
-- **Task fails and the instance boots the old AMI.** The reboot completes, the next `GetDriftStatus` sees the `failed` task and returns `Replace`, and core replaces the node through its normal drift path.
+- **Task fails and the instance boots the old AMI.** The reboot completes, the next `GetDriftStatus` sees the `failed` task and returns `ReplaceNode`, and core replaces the node through its normal drift path.
 - **Task fails before the instance reboots.** If EC2 rejects the task, the reboot fails right away. Otherwise no new boot appears, and core deletes the NodeClaim when its observation window ends.
-- **Task ends `failed-detached`.** The instance has no root volume and never comes back, so core deletes the NodeClaim when its observation window ends and the instance is terminated.
+- **Task goes `failing-detached`.** The instance has no root volume and never comes back, so Karpenter replaces the node as soon as EC2 reports `failing-detached`.
 - **A failed task leaks the original root volume.** A task that fails shortly after it starts can go through `failing-detached` to `failed`, about 31 minutes in testing, and EC2 reattaches the original root with `DeleteOnTermination=false`.
-  The node boots the old AMI and is replaced on the next drift pass, and when its instance terminates the original root stays behind as an `available` volume.
+  Karpenter has already replaced the node at `failing-detached`, and when its instance terminates the original root stays behind as an `available` volume.
   `DeleteReplacedRootVolume` only deletes the original volume after a successful swap.
   Karpenter does not delete these volumes, so the user docs tell operators to watch for them (see [Observability](#observability)).
 - **First-boot network config claims pod IPs.** The new root volume boots as a new instance, but the instance keeps its network interfaces and the secondary IPs the VPC CNI assigned to pods.
@@ -296,14 +296,14 @@ A follow-up issue tracks it after the implementation merges.
 
 - `amiDriftAction` defaults to `ReplaceNode` and is excluded from the drift hash.
   Upgrading changes nothing.
-- Opting in needs the `ReplaceRootVolume` feature gate and the IAM above.
-  With the gate disabled, the provider leaves core's `RebootForDrift` at `false` and `GetDriftStatus` never returns the `Reboot` action for drift, so drift behaves as it does today.
-  Without it, the [authorization check](#authorization-check) marks the AMIs `Unauthorized` and AMI drift keeps replacing instances, as with `ReplaceNode`, with an event naming the reason.
+- Opting in needs the `ReplaceRootVolume` feature gate, the core `InPlaceDrift` feature gate and the IAM above.
+  With either gate disabled, Karpenter makes no root volume task calls and `GetDriftStatus` never returns the `RebootNode` action for drift, so drift behaves as it does today.
+  Without the read permissions, AMI drift keeps replacing instances, as with `ReplaceNode`, with an event naming the reason; a denied create is only found after the drain, and the drained node is replaced.
 
 ## Graduation Criteria
 
-- **Alpha:** opt-in through the `ReplaceRootVolume` AWS feature gate, documented as alpha and disabled by default, plus `amiDriftAction` per EC2NodeClass, with AWS as the first provider.
-  The gate keeps the static drift controller's use of `GetDriftStatus` to clusters that opt in. Proves the gates on real fleets.
+- **Alpha:** opt-in through the `ReplaceRootVolume` AWS feature gate and the core `InPlaceDrift` feature gate, both documented as alpha and disabled by default, plus `amiDriftAction` per EC2NodeClass, with AWS as the first provider.
+  The core gate keeps the static drift controller's use of `GetDriftStatus` to clusters that opt in. Proves the gates on real fleets.
 - **Beta:** after production data on swap duration across instance types, the gate is enabled by default. `amiDriftAction` keeps defaulting to `ReplaceNode`, because launching a replacement before terminating is faster, so in-place stays opt-in per EC2NodeClass for nodes whose instance-store data must survive.
 
 ## Open Questions
@@ -317,7 +317,7 @@ A follow-up issue tracks it after the implementation merges.
 - **Drift hash.** `amiDriftAction` is excluded with `hash:"ignore"`.
   [`EC2NodeClass.Hash`](https://github.com/aws/karpenter-provider-aws/blob/103b2f0a/pkg/apis/v1/ec2nodeclass.go#L553) hashes the whole spec, so without it turning the field on would drift every node on the EC2NodeClass for a non-AMI reason, and they would all be replaced.
 - **Drift check order.** [`isNodeClassDrifted`](https://github.com/aws/karpenter-provider-aws/blob/103b2f0a/pkg/cloudprovider/drift.go#L45-L55) returns `AMIDrift` before it checks security groups, subnets, capacity reservations and placement groups.
-  `GetDriftStatus` needs to know AMI is the only drift, so the AMI check moves after the others when `amiDriftAction` is `ReplaceRootVolume`.
+  `GetDriftStatus` needs to know AMI is the only drift, so when `amiDriftAction` is `ReplaceRootVolume` the other checks still run after AMI drift.
 - **Target AMI.** The target is the `status.amis` entry whose requirements match the NodeClaim, the same choice a launch makes.
   While its `inPlaceUpgrade` result is not computed yet, `GetDriftStatus` returns an error and the node is retried on a later pass, so turning the policy on never races into replacements.
   The AMI reconciler only carries each AMI's existing result over by AMI ID.
@@ -325,15 +325,15 @@ A follow-up issue tracks it after the implementation merges.
   It retries a check that couldn't complete after 1 minute and otherwise requeues every 5 minutes, so a first result normally lands well within it.
 - **AMI-level gates.** Snapshot sharing and product codes can change outside Karpenter, so the in-place upgrade sub-reconciler recomputes them every 5 minutes, the same interval as the [AMI controller](https://github.com/aws/karpenter-provider-aws/blob/e9a7e995/pkg/controllers/nodeclass/ami.go#L97).
   They are not checked again before each swap: if something changed outside Karpenter, EC2 rejects the task and the reboot fails.
-- **Task tags.** `CreateReplaceRootVolumeTask` sets `TagSpecifications` on the task with the same tags Karpenter puts on the instances it launches ([`GetTags`](https://github.com/aws/karpenter-provider-aws/blob/eba4e8a7/pkg/utils/utils.go#L100-L123): `kubernetes.io/cluster/<cluster>`, `eks:eks-cluster-name`, `karpenter.sh/nodepool`, `karpenter.k8s.aws/ec2nodeclass` and the EC2NodeClass `spec.tags`).
-  Task lookups only count tasks that carry this cluster's tags, so a task an operator created by hand never decides a drift answer.
+- **Task tags.** `CreateReplaceRootVolumeTask` sets `TagSpecifications` on the task and the new root volume with the same tags Karpenter puts on the instances it launches ([`GetTags`](https://github.com/aws/karpenter-provider-aws/blob/eba4e8a7/pkg/utils/utils.go#L100-L123): `kubernetes.io/cluster/<cluster>`, `eks:eks-cluster-name`, `karpenter.sh/nodepool`, `karpenter.k8s.aws/ec2nodeclass` and the EC2NodeClass `spec.tags`).
+  The task also gets a `karpenter.k8s.aws/replace-root-volume-token` tag, and task lookups only count tasks that carry it, so a task an operator created by hand never decides a drift answer.
 - **Batched task lookups.** Each lookup names one instance, and a batcher merges the lookups that arrive together (up to 200 instances) into one paged `DescribeReplaceRootVolumeTasks` call with all their IDs in the `instance-id` filter.
-  The latest task per instance is cached for steps 3 and 4, and an unfinished one is described again at most every 15 seconds.
-  `instance-id` is the only filter the [API](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_DescribeReplaceRootVolumeTasks.html) takes, so the cluster tag check runs on the returned tasks, and the call pages at up to 50 tasks.
+  The latest task per instance is cached for steps 3 and 4 for an hour, and an unfinished one for a minute; the step 4 controller describes an unfinished one every 10 seconds.
+  `instance-id` is the only filter the [API](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_DescribeReplaceRootVolumeTasks.html) takes, so the tag check runs on the returned tasks, and the call pages at up to 50 tasks.
   A NodeClaim without a `Rebooting` condition has never had a Karpenter task, so it needs no lookup.
-  `UnauthorizedOperation` from the call counts as no tasks: repair also reboots nodes, and an account that reboots unhealthy nodes may not have the permission.
-  Swaps only start when the authorization check found it.
+  `UnauthorizedOperation` from the call fails every lookup for 5 minutes, so AMI drift replaces the node and a committed drift reboot fails.
+  Repair reboots make no lookup, so an account that only reboots unhealthy nodes doesn't need the permission.
   A finished task cannot change, so it is not described again.
-  `CloudProvider.Reboot` still describes the one instance right before it creates a task, because that lookup, not the `ClientToken`, is what finds a running task: EC2 does not always reject a reused token whose parameters changed, for example when the EC2NodeClass AMI drifts again between retries.
+  `CloudProvider.Reboot` still reads the instance's latest task before it creates one, and a task of this operation decides the reboot; a retried create gets back the operation's task through the `ClientToken`.
 - **Task parameters.** `DeleteReplacedRootVolume=true`, so successful swaps do not leak the original root volume (failed ones can, see [Edge Cases](#edge-cases)).
   `ClientToken` is the SHA-256 hex digest of `operationID`: core's `operationID` is about 93 characters (`<NodeClaim UID>-<request time in ns>-<boot ID>`) and EC2 allows 64, and the digest is exactly 64 characters and the same on every retry.
